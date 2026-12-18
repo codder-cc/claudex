@@ -13,8 +13,10 @@ Stored keys (all strings):
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+import time
 from typing import Any, Dict, List, Optional
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
@@ -49,13 +51,14 @@ def _http(method: str, url: str, data: Optional[dict] = None,
             raw = resp.read()
             return json.loads(raw) if raw else {}
     except HTTPError as exc:
+        err_data = None
         try:
             body_text = exc.read().decode(errors="replace")
             err_data = json.loads(body_text)
             msg = err_data.get("error", body_text)
         except Exception:
             msg = str(exc)
-        raise SharingAPIError(exc.code, msg) from exc
+        raise SharingAPIError(exc.code, msg, err_data if isinstance(err_data, dict) else None) from exc
     except URLError as exc:
         raise SharingAPIError(0, f"Network error: {exc.reason}") from exc
 
@@ -63,10 +66,11 @@ def _http(method: str, url: str, data: Optional[dict] = None,
 class SharingAPIError(Exception):
     """Raised when the sharing API returns a non-2xx response."""
 
-    def __init__(self, status_code: int, message: str):
+    def __init__(self, status_code: int, message: str, data: Optional[dict] = None):
         super().__init__(f"[{status_code}] {message}")
         self.status_code = status_code
         self.message = message
+        self.data = data or {}   # the parsed JSON error body, when there was one
 
 
 class SharingCredentials:
@@ -100,17 +104,85 @@ class SharingCredentials:
                 pass
 
 
+# Refresh the access token this long before its `exp` (the server issues 1-hour tokens).
+_REFRESH_MARGIN_S = 60
+
+
+def _jwt_exp(token: str) -> Optional[float]:
+    """The ``exp`` claim of a JWT — unverified, only to decide when to refresh."""
+    try:
+        payload = token.split(".")[1]
+        return float(json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["exp"])
+    except (IndexError, KeyError, TypeError, ValueError):
+        return None
+
+
+def _needs_refresh(token: str) -> bool:
+    exp = _jwt_exp(token)
+    return exp is not None and exp - time.time() < _REFRESH_MARGIN_S
+
+
+def refresh_session(endpoint: str, creds: Optional[SharingCredentials] = None) -> str:
+    """Trade the stored refresh token for a new access token, persist and return it.
+
+    Raises :class:`SharingAPIError` (401) when the session cannot be renewed.
+    """
+    endpoint = endpoint.rstrip("/")
+    creds = creds or SharingCredentials(endpoint)
+    expired = SharingAPIError(401, f"Session for {endpoint} expired. Run: claudex share auth")
+    refresh = creds.load_refresh()
+    if not refresh:
+        raise expired
+    try:
+        result = _http("POST", endpoint + "/api/v1/auth/refresh", data={"refresh_token": refresh})
+    except SharingAPIError as e:
+        if e.status_code in (400, 401, 403):
+            raise expired from e
+        raise
+    jwt = result.get("access_token") or result.get("token", "")
+    if not jwt:
+        raise SharingAPIError(0, "Server did not return an access token")
+    creds.save(jwt=jwt, refresh=result.get("refresh_token") or refresh,
+               expires_at=result.get("expires_at", ""))
+    return jwt
+
+
+def fresh_jwt(endpoint: str) -> Optional[str]:
+    """The stored access token for *endpoint*, renewed first if it is (about to
+    be) expired. None when not logged in or the session can no longer be renewed."""
+    creds = SharingCredentials(endpoint.rstrip("/"))
+    jwt = creds.load_jwt()
+    if jwt and _needs_refresh(jwt):
+        try:
+            jwt = refresh_session(endpoint, creds)
+        except SharingAPIError as e:
+            if e.status_code != 401:
+                raise
+            return None
+    return jwt
+
+
 class SharingClient:
     """Authenticated client for the claudex sharing API.
 
     Args:
         endpoint: Base URL of the sharing server (e.g. ``https://codder.cc``).
         jwt_token: Valid site access token (Bearer).
+        credentials: Where the session is stored; given, the access token is
+            renewed with the refresh token shortly before it expires.
     """
 
-    def __init__(self, endpoint: str, jwt_token: str):
+    def __init__(self, endpoint: str, jwt_token: str,
+                 credentials: Optional[SharingCredentials] = None):
         self._endpoint = endpoint.rstrip("/")
-        self._auth_header = {"Authorization": f"Bearer {jwt_token}"}
+        self._jwt = jwt_token
+        self._credentials = credentials
+
+    @property
+    def _auth_header(self) -> dict:
+        if self._credentials is not None and _needs_refresh(self._jwt):
+            self._jwt = refresh_session(self._endpoint, self._credentials)
+        return {"Authorization": f"Bearer {self._jwt}"}
 
     def _url(self, path: str) -> str:
         return self._endpoint + path
@@ -185,17 +257,34 @@ class SharingClient:
         )
 
     # ── auth drops (remote-login hand-off; see claudex.core.drops) ───────────
-    def create_drop(self, label: str, backend: str = "claude", ttl_minutes: int = 15) -> dict:
+    def create_drop(self, label: str, backend: str = "claude", ttl_minutes: int = 15,
+                    pake_msg: Optional[str] = None) -> dict:
+        """A token drop (returns ``write_token``) or, with *pake_msg*, a code drop (returns ``code``)."""
         payload = {"label": label, "backend": backend, "ttl_minutes": int(ttl_minutes)}
+        if pake_msg:
+            payload["pake_msg"] = pake_msg
         return _http("POST", self._url("/api/v1/claudex/drops"), data=payload, headers=self._auth_header)
 
     def get_drop(self, drop_id: str) -> Optional[dict]:
-        """The filled drop, or None while the other machine has not written yet (204)."""
+        """The drop's state, or None while there is nothing new for the owner (204).
+
+        Token drops answer only once filled; code drops also report ``claimed``
+        (with the other side's ``pake_msg`` + ``confirm`` once it answered) and
+        ``confirmed``. 410 (cancelled / expired) raises with ``data["status"]``."""
         data = _http("GET", self._url(f"/api/v1/claudex/drops/{drop_id}"), headers=self._auth_header)
         return data or None
 
     def delete_drop(self, drop_id: str) -> None:
         _http("DELETE", self._url(f"/api/v1/claudex/drops/{drop_id}"), headers=self._auth_header)
+
+    def confirm_drop(self, drop_id: str, confirm: str) -> dict:
+        """Code drop: the other side's confirmation verified; send ours — the drop becomes writable."""
+        return _http("POST", self._url(f"/api/v1/claudex/drops/{drop_id}/confirm"),
+                     data={"confirm": confirm}, headers=self._auth_header)
+
+    def burn_drop(self, drop_id: str) -> None:
+        """Code drop: cancel the transfer for good (e.g. the passphrase did not match)."""
+        _http("POST", self._url(f"/api/v1/claudex/drops/{drop_id}/burn"), headers=self._auth_header)
 
     def list_drops(self) -> List[dict]:
         data = _http("GET", self._url("/api/v1/claudex/drops"), headers=self._auth_header)
@@ -262,6 +351,29 @@ def fill_drop(endpoint: str, drop_id: str, write_token: str, ciphertext: bytes,
                  headers={"X-Drop-Token": write_token})
 
 
+# ── code drops, the login machine's side: no account, the write token is all ─
+def claim_drop(endpoint: str, code: str) -> dict:
+    """Trade a code for ``{drop_id, pake_msg, write_token, label, backend, …}``. The code burns."""
+    return _http("POST", endpoint.rstrip("/") + "/api/v1/claudex/drops/claim", data={"code": code})
+
+
+def answer_drop(endpoint: str, drop_id: str, write_token: str, pake_msg: str, confirm: str) -> dict:
+    """Post our SPAKE2 message + key confirmation (accepted once)."""
+    return _http("PUT", endpoint.rstrip("/") + f"/api/v1/claudex/drops/{drop_id}/peer",
+                 data={"pake_msg": pake_msg, "confirm": confirm}, headers={"X-Drop-Token": write_token})
+
+
+def peer_drop_status(endpoint: str, drop_id: str, write_token: str) -> dict:
+    """``{status, confirm?}``; 410 (cancelled / expired) raises with ``data["status"]``."""
+    return _http("GET", endpoint.rstrip("/") + f"/api/v1/claudex/drops/{drop_id}/peer",
+                 headers={"X-Drop-Token": write_token})
+
+
+def peer_burn_drop(endpoint: str, drop_id: str, write_token: str) -> None:
+    _http("DELETE", endpoint.rstrip("/") + f"/api/v1/claudex/drops/{drop_id}/peer",
+          headers={"X-Drop-Token": write_token})
+
+
 def login(endpoint: str, username: str, password: str) -> SharingClient:
     """Authenticate to the sharing endpoint and persist credentials.
 
@@ -282,7 +394,7 @@ def login(endpoint: str, username: str, password: str) -> SharingClient:
 
     creds = SharingCredentials(endpoint)
     creds.save(jwt=jwt, refresh=refresh, expires_at=expires_at)
-    return SharingClient(endpoint, jwt)
+    return SharingClient(endpoint, jwt, credentials=creds)
 
 
 def load_client(endpoint: str) -> SharingClient:
@@ -298,4 +410,4 @@ def load_client(endpoint: str) -> SharingClient:
             f"No credentials found for {endpoint}. "
             "Run: claudex share auth"
         )
-    return SharingClient(endpoint, jwt)
+    return SharingClient(endpoint, jwt, credentials=creds)

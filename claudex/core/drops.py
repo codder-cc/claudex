@@ -13,6 +13,16 @@ Security: the one-liner carries the server URL, the drop id, the write token
 and B's PUBLIC key. The server burns the write token on the first successful
 write; the private key never leaves B. A leaked line can neither be replayed
 nor decrypt anything.
+
+Code drops (the default of ``claudex auth remote``) replace the one-liner with
+something a person can type: B picks a passphrase and the server hands out a
+short random code (``K7M2Q``). A runs ``claudex auth fulfill K7M2Q`` and types
+the passphrase. Claiming the code burns it and gives A the write token; then
+both sides run SPAKE2 on the passphrase (it never reaches the server) and
+exchange key confirmations BEFORE A logs in. A wrong passphrase burns the drop:
+one attempt per code, and guessing a code alone gets nobody anywhere. Only
+after both confirmations does A run ``claude /login`` and upload the bundle,
+encrypted under the SPAKE2-derived key.
 """
 
 from __future__ import annotations
@@ -30,14 +40,24 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import claudex.constants as C
-from claudex.core.sharing_client import SharingAPIError, SharingClient, fill_drop, load_client
-from claudex.crypto import decode_drop_token, encode_drop_token, generate_keypair, seal, unseal
+from claudex.core.sharing_client import (
+    SharingAPIError, SharingClient, answer_drop, claim_drop, fill_drop, load_client,
+    peer_burn_drop, peer_drop_status,
+)
+from claudex.crypto import (
+    MIN_PASSPHRASE_LENGTH, decode_drop_token, encode_drop_token, generate_keypair,
+    normalize_drop_code, pake_finish, pake_restore, pake_serialize, pake_start, seal, unseal,
+)
 from claudex.exceptions import AuthError, ClaudexError
 
 DEFAULT_TTL_MINUTES = 15
 POLL_SECONDS = 3.0
 #: what a Claude login leaves behind that another machine needs
 AUTH_FILES = (".credentials.json", ".claude.json")
+
+
+class PassphraseMismatch(ClaudexError):
+    """A code drop was burned because the two sides' passphrases differed."""
 
 
 @dataclass
@@ -50,6 +70,19 @@ class DropRequest:
     drop_id: str
     private_key: str
     token: str
+    expires_at: str
+
+
+@dataclass
+class CodeDropRequest:
+    """Machine B's side of a code drop. *pake_state* embeds the passphrase:
+    it is only ever written to disk (0600) for ``--print-only``."""
+
+    profile_name: str
+    endpoint: str
+    drop_id: str
+    code: str
+    pake_state: str
     expires_at: str
 
 
@@ -79,9 +112,6 @@ def wait_for_drop(req: DropRequest, timeout_s: float, poll_s: float = POLL_SECON
 
     Returns the updated Profile. Raises ClaudexError on expiry/timeout.
     """
-    from claudex.core.auth import AuthManager
-    from claudex.core.profile import ProfileManager
-
     client: SharingClient = load_client(req.endpoint)
     deadline = time.monotonic() + timeout_s
     while True:
@@ -102,8 +132,20 @@ def wait_for_drop(req: DropRequest, timeout_s: float, poll_s: float = POLL_SECON
     if backend != "claude":
         raise ClaudexError(f"Drop carries {backend} credentials; claudex profiles are Claude-only")
     bundle = unseal(req.private_key, base64.b64decode(filled["encrypted_data"]))
-    pm = ProfileManager()
-    profile = pm.get(req.profile_name)
+    profile = _install_into_profile(req.profile_name, bundle)
+    try:
+        client.delete_drop(req.drop_id)
+    except SharingAPIError:
+        pass
+    return profile
+
+
+def _install_into_profile(profile_name: str, bundle: bytes):
+    """Install a login bundle into a profile and record its auth state."""
+    from claudex.core.auth import AuthManager
+    from claudex.core.profile import ProfileManager
+
+    profile = ProfileManager().get(profile_name)
     install_auth_bundle(profile.config_dir, bundle)
     am = AuthManager()
     am._import_claude_credentials(profile.name, profile.config_dir)
@@ -113,11 +155,106 @@ def wait_for_drop(req: DropRequest, timeout_s: float, poll_s: float = POLL_SECON
     if email:
         profile.email = email
     profile.save()
+    return profile
+
+
+def check_passphrase(passphrase: str) -> None:
+    if len((passphrase or "").strip()) < MIN_PASSPHRASE_LENGTH:
+        raise ClaudexError(f"The passphrase must be at least {MIN_PASSPHRASE_LENGTH} characters")
+
+
+def request_code_drop(profile_name: str, endpoint: str, passphrase: str,
+                      ttl_minutes: int = DEFAULT_TTL_MINUTES) -> CodeDropRequest:
+    """Create the profile if needed and a code drop for it; returns the code to show."""
+    from claudex.core.profile import ProfileManager
+
+    check_passphrase(passphrase)
+    pm = ProfileManager()
+    if not pm.exists(profile_name):
+        pm.create(profile_name)
+    client = load_client(endpoint)
+    state, msg = pake_start("B", passphrase)
+    created = client.create_drop(label=profile_name, backend="claude", ttl_minutes=ttl_minutes, pake_msg=msg)
+    if not created.get("code"):
+        try:
+            client.delete_drop(created["drop_id"])
+        except (SharingAPIError, KeyError):
+            pass
+        raise ClaudexError(f"{endpoint} does not support drop codes yet; use `claudex auth remote --token`")
+    return CodeDropRequest(
+        profile_name=profile_name, endpoint=endpoint.rstrip("/"), drop_id=created["drop_id"],
+        code=created["code"], pake_state=pake_serialize(state),
+        expires_at=str(created.get("expires_at") or ""),
+    )
+
+
+def wait_for_code_drop(req: CodeDropRequest, timeout_s: float, poll_s: float = POLL_SECONDS,
+                       on_tick: Optional[Callable[[], None]] = None,
+                       on_status: Optional[Callable[[str], None]] = None):
+    """Drive a code drop from B's side until the credentials are installed.
+
+    Verifies A's key confirmation as soon as it arrives — a mismatch burns the
+    drop and raises :class:`PassphraseMismatch` — then confirms back and waits
+    for the encrypted bundle. Returns the updated Profile.
+    """
+    client: SharingClient = load_client(req.endpoint)
+    deadline = time.monotonic() + timeout_s
+    keys = None
+    said = set()
+
+    def say(key: str, message: str) -> None:
+        if key not in said:
+            said.add(key)
+            if on_status:
+                on_status(message)
+
+    while True:
+        try:
+            drop = client.get_drop(req.drop_id) or {}
+        except SharingAPIError as e:
+            if e.status_code == 410 and e.data.get("status") == "burned":
+                raise ClaudexError("The transfer was cancelled on the other machine")
+            if e.status_code == 410:
+                raise ClaudexError("The code expired before the other machine used it")
+            raise
+        status = drop.get("status")
+        if keys is None and drop.get("pake_msg"):
+            try:
+                keys = pake_finish(pake_restore("B", req.pake_state), drop["pake_msg"], req.drop_id)
+                ok = keys.verify("A", drop.get("confirm"))
+            except ValueError:
+                ok = False
+            if not ok:
+                _quietly(client.burn_drop, req.drop_id)
+                raise PassphraseMismatch("The passphrase did not match — the transfer is cancelled. "
+                                         "Start again to get a new code.")
+            if status == "claimed":
+                client.confirm_drop(req.drop_id, keys.confirm("B"))
+            say("confirmed", "Passphrase verified — waiting for the login on the other machine…")
+        elif status == "claimed":
+            say("claimed", "Code entered on the other machine — checking the passphrase…")
+        if drop.get("encrypted_data"):
+            if keys is None:
+                raise ClaudexError("The bundle arrived but this side has no key for it")
+            bundle = keys.open(base64.b64decode(drop["encrypted_data"]))
+            break
+        if time.monotonic() >= deadline:
+            raise ClaudexError("Timed out waiting for the other machine")
+        if on_tick:
+            on_tick()
+        time.sleep(poll_s)
+    if str(drop.get("backend") or "claude") != "claude":
+        raise ClaudexError(f"Drop carries {drop.get('backend')} credentials; claudex profiles are Claude-only")
+    profile = _install_into_profile(req.profile_name, bundle)
+    _quietly(client.delete_drop, req.drop_id)
+    return profile
+
+
+def _quietly(fn, *args) -> None:
     try:
-        client.delete_drop(req.drop_id)
+        fn(*args)
     except SharingAPIError:
         pass
-    return profile
 
 
 def install_auth_bundle(config_dir: Path, bundle: bytes) -> list:
@@ -179,13 +316,107 @@ def fulfill_drop(token: str, login_runner: Optional[Callable[[dict], None]] = No
     *login_runner(env)* is injectable for tests. Returns the backend name.
     The temporary dir and the Keychain entry Claude creates for it are removed.
     """
-    from claudex.core.auth import AuthManager
-
     info = decode_drop_token(token)
     if info["b"] != "claude":
         raise ClaudexError(f"This drop expects {info['b']} credentials; claudex can only log in to Claude "
                            f"(use `aimux auth fulfill` for other backends)")
-    drop_id = str(info["d"])
+    bundle = _login_and_pack(str(info["d"]), login_runner, on_status)
+    sealed = seal(str(info["k"]), bundle)
+    if on_status:
+        on_status(f"Uploading sealed credentials to {info['e']}…")
+    fill_drop(str(info["e"]), str(info["d"]), str(info["w"]), sealed, "claude")
+    return "claude"
+
+
+def fulfill_code(code: str, passphrase: str, endpoint: str,
+                 login_runner: Optional[Callable[[dict], None]] = None,
+                 on_status: Optional[Callable[[str], None]] = None,
+                 poll_s: float = POLL_SECONDS, timeout_s: float = 3600) -> str:
+    """Machine A's side of a code drop; no account on the server needed.
+
+    Claims the code, proves the passphrase via SPAKE2 key confirmation, and
+    only when the owner has confirmed back runs ``claude /login`` and uploads
+    the bundle encrypted under the shared key. Returns the owner's profile
+    label. Raises :class:`PassphraseMismatch` if the passphrase was wrong (the
+    drop is then burned for good).
+    """
+    norm = normalize_drop_code(code)
+    if norm is None:
+        raise ClaudexError(f"'{code}' is not a drop code (5 letters/digits, e.g. K7M2Q)")
+    check_passphrase(passphrase)
+    endpoint = endpoint.rstrip("/")
+    try:
+        claim = claim_drop(endpoint, norm)
+    except SharingAPIError as e:
+        if e.status_code == 404:
+            raise ClaudexError("Unknown, already used or expired code") from e
+        if e.status_code == 429:
+            raise ClaudexError("Too many attempts from this network — wait a few minutes") from e
+        raise
+    drop_id, token = str(claim["drop_id"]), str(claim["write_token"])
+    if (claim.get("backend") or "claude") != "claude":
+        _quietly(peer_burn_drop, endpoint, drop_id, token)
+        raise ClaudexError(f"This drop expects {claim['backend']} credentials; claudex can only log in to Claude")
+    try:
+        _code_handshake_and_upload(endpoint, claim, drop_id, token, passphrase, login_runner,
+                                   on_status, poll_s, timeout_s)
+    except KeyboardInterrupt:
+        _quietly(peer_burn_drop, endpoint, drop_id, token)   # the owner stops waiting at once
+        raise
+    return str(claim.get("label") or "")
+
+
+def _code_handshake_and_upload(endpoint: str, claim: dict, drop_id: str, token: str, passphrase: str,
+                               login_runner, on_status, poll_s: float, timeout_s: float) -> None:
+    state, msg = pake_start("A", passphrase)
+    try:
+        keys = pake_finish(state, str(claim.get("pake_msg") or ""), drop_id)
+    except ValueError:
+        _quietly(peer_burn_drop, endpoint, drop_id, token)
+        raise
+    answer_drop(endpoint, drop_id, token, msg, keys.confirm("A"))
+    if on_status:
+        on_status("Checking the passphrase with the other machine…")
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            peer = peer_drop_status(endpoint, drop_id, token)
+        except SharingAPIError as e:
+            if e.status_code == 410 and e.data.get("status") == "burned":
+                raise PassphraseMismatch("The other machine cancelled the transfer — most likely the "
+                                         "passphrase did not match. Ask for a new code.") from e
+            if e.status_code == 410:
+                raise ClaudexError("The drop expired") from e
+            raise
+        if peer.get("confirm"):
+            if not keys.verify("B", peer["confirm"]):
+                _quietly(peer_burn_drop, endpoint, drop_id, token)
+                raise ClaudexError("The other machine could not prove the passphrase — transfer cancelled")
+            break
+        if time.monotonic() >= deadline:
+            _quietly(peer_burn_drop, endpoint, drop_id, token)
+            raise ClaudexError("Timed out waiting for the other machine to confirm")
+        time.sleep(poll_s)
+    if on_status:
+        on_status("Passphrase verified.")
+    try:
+        bundle = _login_and_pack(drop_id, login_runner, on_status)
+    except Exception:
+        _quietly(peer_burn_drop, endpoint, drop_id, token)   # the owner stops waiting at once
+        raise
+    if on_status:
+        on_status(f"Uploading encrypted credentials to {endpoint}…")
+    fill_drop(endpoint, drop_id, token, keys.seal(bundle), "claude")
+
+
+def _login_and_pack(drop_id: str, login_runner: Optional[Callable[[dict], None]],
+                    on_status: Optional[Callable[[str], None]]) -> bytes:
+    """``claude /login`` in a temporary config dir; returns the packed auth files.
+
+    The temporary dir and the Keychain entry Claude creates for it are removed.
+    """
+    from claudex.core.auth import AuthManager
+
     work_dir = C.CLAUDEX_HOME / ".drops" / drop_id
     if work_dir.exists():
         shutil.rmtree(work_dir, ignore_errors=True)
@@ -220,14 +451,9 @@ def fulfill_drop(token: str, login_runner: Optional[Callable[[dict], None]] = No
                 creds_path.chmod(0o600)
         if not _has_access_token(creds_path):
             raise AuthError("Claude login did not produce credentials; nothing uploaded")
-        bundle = _pack(work_dir)
-        sealed = seal(str(info["k"]), bundle)
-        if on_status:
-            on_status(f"Uploading sealed credentials to {info['e']}…")
-        fill_drop(str(info["e"]), drop_id, str(info["w"]), sealed, "claude")
+        return _pack(work_dir)
     finally:
         _cleanup(am, temp_name, work_dir)
-    return "claude"
 
 
 def _has_access_token(path: Path) -> bool:

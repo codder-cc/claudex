@@ -123,8 +123,9 @@ claudex share push <name>       Encrypt and upload a profile; prints share token
 claudex share pull <token> <n>  Download and decrypt a profile to a new name
 claudex share list              List your uploaded shares
 claudex share revoke <id>       Revoke an uploaded share
-claudex auth remote <name>      Log in on another machine; credentials land here
-claudex auth fulfill [token]    Run on the other machine: `claude /login` + sealed upload
+claudex auth add <name> --remote  Log in on another machine via code + passphrase
+claudex auth remote <name>      Same; --token prints a long `axd_` one-liner instead
+claudex auth fulfill [code]     Run on the other machine: `claude /login` + encrypted upload
 
 claudex fleet dispatch "<p>"    Run a headless `claude -p` job (auto-picks a profile)
 claudex fleet status [job]      Show one job or a table of all
@@ -232,6 +233,43 @@ claudex mcp setup work                      # writes mcp_servers.json for the pr
 ```
 
 The encryption design: a 32-byte AES key is generated locally, the tar.gz bundle is encrypted, ciphertext is uploaded, and the share token encodes `base64url(uuid_bytes + aes_key)`. The server cannot decrypt stored bundles.
+
+---
+
+## Remote login — log in on another machine
+
+When the browser login has to happen on a different machine (a laptop next to a
+headless box, a work machine whose account you want at home), the credentials can
+travel to the profile that needs them:
+
+```bash
+# Machine B — where the profile lives (must be logged in: `claudex share auth`)
+claudex auth add work --remote
+#   Passphrase: ********          ← you make it up, ≥ 4 characters
+#   Code: K7M2Q  (valid 15 min, one attempt)
+
+# Machine A — where you can log in (needs claudex + claude, NO server account)
+claudex auth fulfill k7m2q
+#   Passphrase (one attempt): ********
+#   → the usual `claude /login`, then the credentials land in `work` on machine B
+```
+
+How it is protected:
+
+- **The code** (5 characters, Crockford base32 — case and look-alikes don't matter)
+  only finds the transfer on the server. The first machine to claim it burns it and
+  receives a write-only token; claiming is rate-limited per IP.
+- **The passphrase never reaches the server.** Both machines run SPAKE2 on it and
+  prove to each other that they derived the same key *before* the login starts.
+  A wrong passphrase cancels the transfer on both sides — one attempt per code, so
+  guessing a code gets nobody anywhere.
+- The credentials travel encrypted under that key (AES-256-GCM); the server only
+  ever relays PAKE messages and ciphertext. The temporary login on machine A is wiped.
+
+`claudex auth remote work --token` prints the older one-line `axd_…` token instead
+(no passphrase; also accepted by `aimux auth fulfill`). `--print-only` shows the code and
+exits; `claudex auth collect work` then finishes the transfer on machine B (machine A
+waits at the passphrase check until B is collecting).
 
 ---
 

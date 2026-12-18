@@ -24,6 +24,10 @@ ENV_SUPERVISOR = "CLAUDEX_SUPERVISOR"
 # Credential storage
 CREDENTIAL_SERVICE = "claudex"
 
+# Sharing server a login machine falls back to for `auth fulfill <code>` when it
+# has none configured (it needs no account there)
+DEFAULT_SHARING_ENDPOINT = "https://codder.cc"
+
 # Shell integration marker (used to detect existing installs)
 SHELL_MARKER_BEGIN = "# >>> claudex shell integration >>>"
 SHELL_MARKER_END   = "# <<< claudex shell integration <<<"

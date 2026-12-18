@@ -98,7 +98,7 @@ if sys.platform == "win32":
     sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
 
 from claudex.constants import (
-    CLAUDE_BIN, CLAUDE_CONFIG_DIR_ENV, CLAUDEX_HOME, PROFILES_DIR,
+    CLAUDE_BIN, CLAUDE_CONFIG_DIR_ENV, CLAUDEX_HOME, DEFAULT_SHARING_ENDPOINT, PROFILES_DIR,
 )
 from claudex.core.auth import AuthManager
 from claudex.core.config import load_config
@@ -403,8 +403,16 @@ def auth_group() -> None:
 
 @auth_group.command("add")
 @click.argument("name")
-def auth_add(name: str) -> None:
-    """Launch Claude OAuth login for a profile."""
+@click.option("--remote", is_flag=True,
+              help="Log in on ANOTHER machine with a short code + passphrase (see `auth remote`)")
+@click.option("--ttl", type=int, default=15, show_default=True, help="With --remote: minutes the code stays valid")
+@click.option("--endpoint", "-e", default=None, help="With --remote: sharing server URL (overrides config)")
+@click.pass_context
+def auth_add(ctx: click.Context, name: str, remote: bool, ttl: int, endpoint: Optional[str]) -> None:
+    """Launch Claude OAuth login for a profile (--remote: on another machine)."""
+    if remote:
+        ctx.invoke(auth_remote, name=name, ttl=ttl, print_only=False, endpoint=endpoint, legacy_token=False)
+        return
     try:
         pm = _pm()
         am = _auth()
@@ -425,18 +433,25 @@ def auth_add(name: str) -> None:
 
 @auth_group.command("remote")
 @click.argument("name")
-@click.option("--ttl", type=int, default=15, show_default=True, help="Minutes the drop stays open")
-@click.option("--print-only", is_flag=True, help="Print the one-liner and exit; collect later with `auth collect`")
+@click.option("--ttl", type=int, default=15, show_default=True, help="Minutes the code (or drop) stays valid")
+@click.option("--print-only", is_flag=True, help="Show the code and exit; collect later with `auth collect`")
 @click.option("--endpoint", "-e", default=None, help="Sharing server URL (overrides config)")
-def auth_remote(name: str, ttl: int, print_only: bool, endpoint: Optional[str]) -> None:
+@click.option("--token", "legacy_token", is_flag=True,
+              help="Print a one-line `axd_…` token instead of a code (also works with `aimux auth fulfill`)")
+def auth_remote(name: str, ttl: int, print_only: bool, endpoint: Optional[str], legacy_token: bool) -> None:
     """Log in on ANOTHER machine; the credentials land in profile NAME here.
 
-    Prints one line to run on the other machine (`claudex auth fulfill …`,
-    `aimux auth fulfill …` works with the same token). That machine performs
-    the normal `claude /login` and uploads the sealed credentials; this
-    command waits, installs them into the profile and deletes the drop. The
-    other machine needs no account on the sharing server.
+    You choose a one-time passphrase and get a short code (e.g. K7M2Q). On the
+    other machine run `claudex auth fulfill K7M2Q` and type the passphrase:
+    that machine performs the normal `claude /login` and sends the credentials
+    back, encrypted under a key both sides derive from the passphrase (SPAKE2)
+    — the passphrase never reaches the server. A wrong passphrase cancels the
+    transfer: one attempt per code. The other machine needs no account on the
+    sharing server; this one must be logged in (`claudex share auth`).
     """
+    if not legacy_token:
+        _auth_remote_code(name, ttl, print_only, endpoint)
+        return
     from claudex.core.drops import request_drop, wait_for_drop
     from claudex.core.sharing_client import SharingAPIError
 
@@ -465,18 +480,84 @@ def auth_remote(name: str, ttl: int, print_only: bool, endpoint: Optional[str]) 
                   f"{', ' + profile.email if profile.email else ''})")
 
 
+def _auth_remote_code(name: str, ttl: int, print_only: bool, endpoint: Optional[str]) -> None:
+    from claudex.core.drops import request_code_drop
+    from claudex.core.sharing_client import SharingAPIError
+
+    ep = _resolve_endpoint(endpoint)
+    passphrase = _prompt_new_passphrase()
+    try:
+        req = request_code_drop(name, ep, passphrase, ttl_minutes=ttl)
+    except (ClaudexError, RuntimeError, SharingAPIError) as e:
+        console.print(f"[red]Error:[/red] {e}")
+        sys.exit(1)
+    hint = f"claudex auth fulfill {req.code}"
+    if req.endpoint != DEFAULT_SHARING_ENDPOINT:
+        hint += f" -e {req.endpoint}"
+    console.print(f"\nCode: [bold green]{req.code}[/bold green]  (valid {ttl} min, one attempt)\n")
+    console.print("On the machine where you can log in, run:\n")
+    console.print(f"  [green bold]{hint}[/green bold]\n")
+    console.print("and enter the same passphrase there.")
+    if print_only:
+        _save_pending_drop(req)
+        console.print(f"Then collect it here with: [cyan]claudex auth collect {name}[/cyan]")
+        return
+    console.print("Waiting for the other machine… (Ctrl-C cancels the transfer)")
+    _collect_code_drop(req, timeout_s=ttl * 60 + 30)
+
+
+def _prompt_new_passphrase() -> str:
+    from claudex.crypto import MIN_PASSPHRASE_LENGTH
+
+    console.print(f"Choose a one-time passphrase (at least {MIN_PASSPHRASE_LENGTH} characters). You will "
+                  "type it on the other machine; it never leaves the two machines.")
+    while True:
+        passphrase = click.prompt("Passphrase", hide_input=True, confirmation_prompt="Repeat passphrase")
+        if len(passphrase.strip()) >= MIN_PASSPHRASE_LENGTH:
+            return passphrase
+        console.print(f"[red]At least {MIN_PASSPHRASE_LENGTH} characters, please.[/red]")
+
+
+def _collect_code_drop(req, timeout_s: float) -> None:
+    from claudex.core.drops import wait_for_code_drop
+    from claudex.core.sharing_client import SharingAPIError, load_client
+
+    try:
+        profile = wait_for_code_drop(req, timeout_s=timeout_s,
+                                     on_status=lambda m: console.print(f"[cyan]{m}[/cyan]"))
+    except KeyboardInterrupt:
+        try:
+            load_client(req.endpoint).burn_drop(req.drop_id)
+        except (SharingAPIError, RuntimeError):
+            pass
+        _clear_pending_drop(req.profile_name)
+        console.print("\n[yellow]Cancelled — the code no longer works.[/yellow]")
+        sys.exit(130)
+    except (ClaudexError, SharingAPIError, RuntimeError) as e:
+        _clear_pending_drop(req.profile_name)
+        console.print(f"[red]Error:[/red] {e}")
+        sys.exit(1)
+    _clear_pending_drop(req.profile_name)
+    _seed_claude_json(profile.config_dir, seed_identity=False)
+    console.print(f"[green]✓[/green] Profile '{profile.name}' authenticated ({profile.auth_type}"
+                  f"{', ' + profile.email if profile.email else ''})")
+
+
 @auth_group.command("collect")
 @click.argument("name")
 @click.option("--timeout", type=int, default=0, help="Seconds to wait (default: until the drop expires)")
 def auth_collect(name: str, timeout: int) -> None:
     """Collect a drop started earlier with `claudex auth remote NAME --print-only`."""
-    from claudex.core.drops import wait_for_drop
+    from claudex.core.drops import CodeDropRequest, wait_for_drop
     from claudex.core.sharing_client import SharingAPIError
 
     req = _load_pending_drop(name)
     if req is None:
         console.print(f"[red]No pending drop for profile '{name}'[/red]")
         sys.exit(1)
+    if isinstance(req, CodeDropRequest):
+        _collect_code_drop(req, timeout_s=timeout or 3600)
+        return
     try:
         profile = wait_for_drop(req, timeout_s=timeout or 3600)
     except (ClaudexError, SharingAPIError) as e:
@@ -488,25 +569,47 @@ def auth_collect(name: str, timeout: int) -> None:
 
 
 @auth_group.command("fulfill")
-@click.argument("token", required=False, default=None)
-def auth_fulfill(token: Optional[str]) -> None:
+@click.argument("code", required=False, default=None)
+@click.option("--endpoint", "-e", default=None,
+              help=f"Sharing server for a code (default: config, else {DEFAULT_SHARING_ENDPOINT})")
+def auth_fulfill(code: Optional[str], endpoint: Optional[str]) -> None:
     """Run `claude /login` HERE for a drop created on another machine.
 
-    TOKEN is the `axd_…` argument printed by `auth remote` there (claudex or
-    aimux). Omit it to paste it at a prompt, keeping it out of shell history.
-    Needs no account on the sharing server. Temporary files are removed.
+    CODE is the short code shown by `claudex auth remote` there; you are then
+    asked for the passphrase chosen there — one attempt, a wrong one cancels
+    the transfer. A one-line `axd_…` token (claudex `--token` or aimux) works
+    too. Omit CODE to enter it at a prompt. Needs no account on the sharing
+    server. Temporary files are removed.
     """
-    from claudex.core.drops import fulfill_drop
+    from claudex.core.drops import PassphraseMismatch, fulfill_code, fulfill_drop
     from claudex.core.sharing_client import SharingAPIError
+    from claudex.crypto import DROP_TOKEN_PREFIX, normalize_drop_code
 
-    if not token:
-        token = click.prompt("Drop token", hide_input=True)
+    if not code:
+        code = click.prompt("Code")
+    code = code.strip()
+    on_status = lambda m: console.print(f"[cyan]{m}[/cyan]")  # noqa: E731
+    label = ""
     try:
-        fulfill_drop(token.strip(), on_status=lambda m: console.print(f"[cyan]{m}[/cyan]"))
+        if code.startswith(DROP_TOKEN_PREFIX):
+            fulfill_drop(code, on_status=on_status)
+        else:
+            if normalize_drop_code(code) is None:
+                raise ClaudexError(f"'{code}' is neither a drop code (5 letters/digits) nor an axd_ token")
+            ep = (endpoint or load_config().sharing_endpoint or DEFAULT_SHARING_ENDPOINT).rstrip("/")
+            passphrase = click.prompt("Passphrase (one attempt)", hide_input=True)
+            label = fulfill_code(code, passphrase, ep, on_status=on_status)
+    except PassphraseMismatch as e:
+        console.print(f"[red]✗[/red] {e}")
+        sys.exit(1)
     except (ClaudexError, SharingAPIError, ValueError) as e:
         console.print(f"[red]Error:[/red] {e}")
         sys.exit(1)
-    console.print("[green]✓[/green] Credentials delivered. You can close this terminal.")
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Cancelled.[/yellow]")
+        sys.exit(130)
+    where = f" to profile '{label}' on the other machine" if label else ""
+    console.print(f"[green]✓[/green] Credentials delivered{where}. You can close this terminal.")
 
 
 @auth_group.command("login-tunnel")
@@ -542,9 +645,9 @@ def auth_login_tunnel(ref, room, endpoint, profile, email, use_console) -> None:
     async def run():
         try:
             if room:
-                from claudex.core.sharing_client import SharingCredentials
+                from claudex.core.sharing_client import fresh_jwt
                 ep = _resolve_endpoint(endpoint)
-                token = SharingCredentials(ep).load_jwt()
+                token = fresh_jwt(ep)
                 if not token:
                     console.print(f"[red]not logged in to {ep} — run: claudex share auth[/red]")
                     raise SystemExit(1)
@@ -604,13 +707,13 @@ def auth_login_helper(room, endpoint, port) -> None:
 
     async def run():
         if room:
-            from claudex.core.sharing_client import SharingCredentials
+            from claudex.core.sharing_client import fresh_jwt
             try:
                 ep = _resolve_endpoint(endpoint)
             except ClaudexError as e:
                 console.print(f"[red]{e}[/red]")
                 raise SystemExit(1)
-            token = SharingCredentials(ep).load_jwt()
+            token = fresh_jwt(ep)
             if not token:
                 console.print(f"[red]not logged in to {ep} — run: claudex share auth[/red]")
                 raise SystemExit(1)
@@ -642,7 +745,7 @@ def _save_pending_drop(req) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(asdict(req)), encoding="utf-8")
     try:
-        path.chmod(0o600)  # holds the private key
+        path.chmod(0o600)  # holds the private key / the SPAKE2 state
     except OSError:
         pass
 
@@ -650,13 +753,14 @@ def _save_pending_drop(req) -> None:
 def _load_pending_drop(name: str):
     import json
 
-    from claudex.core.drops import DropRequest
+    from claudex.core.drops import CodeDropRequest, DropRequest
 
     path = _pending_drop_path(name)
     if not path.exists():
         return None
     try:
-        return DropRequest(**json.loads(path.read_text(encoding="utf-8")))
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return (CodeDropRequest if "code" in data else DropRequest)(**data)
     except (OSError, ValueError, TypeError):
         return None
 
@@ -3141,13 +3245,13 @@ def peer_serve(profile, model, port, cwd, room, endpoint) -> None:
                      on_event=lambda m: console.print(f"[dim]{m}[/dim]"))
 
     if room:
-        from claudex.core.sharing_client import SharingCredentials
+        from claudex.core.sharing_client import fresh_jwt
         try:
             ep = _resolve_endpoint(endpoint)
         except ClaudexError as e:
             console.print(f"[red]{e}[/red]")
             raise SystemExit(1)
-        token = SharingCredentials(ep).load_jwt()
+        token = fresh_jwt(ep)
         if not token:
             console.print(f"[red]not logged in to {ep} — run: claudex share auth[/red]")
             raise SystemExit(1)
@@ -3183,9 +3287,9 @@ async def _peer_connect(ref, room, endpoint):
     from claudex.core.peer import PeerStore
     from claudex.fleet.peer_stream import PeerClient
     if room:
-        from claudex.core.sharing_client import SharingCredentials
+        from claudex.core.sharing_client import fresh_jwt
         ep = _resolve_endpoint(endpoint)
-        token = SharingCredentials(ep).load_jwt()
+        token = fresh_jwt(ep)
         if not token:
             raise ClaudexError(f"not logged in to {ep} — run: claudex share auth")
         return await PeerClient.connect_relay(ep, room, token, load_device(), PeerStore())

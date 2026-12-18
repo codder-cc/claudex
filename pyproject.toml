@@ -30,6 +30,7 @@ dependencies = [
     "tomli>=2.0; python_version < '3.11'",
     "tomli-w>=1.0",
     "cryptography>=41.0",
+    "spake2>=0.9",
 ]
 
 [project.optional-dependencies]
