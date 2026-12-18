@@ -124,8 +124,10 @@ claudex share pull <token> <n>  Download and decrypt a profile to a new name
 claudex share list              List your uploaded shares
 claudex share revoke <id>       Revoke an uploaded share
 claudex auth add <name> --remote  Log in on another machine via code + passphrase
-claudex auth remote <name>      Same; --token prints a long `axd_` one-liner instead
+claudex auth add <name> --lan   Same over the local network: no server, no account
+claudex auth remote <name>      Same as --remote; --token prints an `axd_` one-liner
 claudex auth fulfill [code]     Run on the other machine: `claude /login` + encrypted upload
+claudex auth scan               Run on the other machine: find a --lan request and fulfil it
 
 claudex fleet dispatch "<p>"    Run a headless `claude -p` job (auto-picks a profile)
 claudex fleet status [job]      Show one job or a table of all
@@ -270,6 +272,27 @@ How it is protected:
 (no passphrase; also accepted by `aimux auth fulfill`). `--print-only` shows the code and
 exits; `claudex auth collect work` then finishes the transfer on machine B (machine A
 waits at the passphrase check until B is collecting).
+
+### On the same local network — no server at all
+
+```bash
+# Machine B — needs the login (no account needed anywhere)
+claudex auth add work --lan
+#   Passphrase: ********
+#   Waiting on the local network: profile work on MacBook-B (192.168.1.23:53211, 15 min, one attempt)
+
+# Machine A — where you can log in
+claudex auth scan
+#   Found: profile work on MacBook-B (192.168.1.23)
+#   Passphrase (one attempt): ********
+#   → `claude /login`, then the credentials go straight to machine B
+```
+
+Machine B announces the request via mDNS and waits for a direct TCP connection; the two
+machines run the same SPAKE2 exchange and key confirmations as above, so the passphrase
+never crosses the network and a wrong one cancels the request (one attempt). If mDNS is
+blocked on the network, B prints its address: `claudex auth scan --host 192.168.1.23:53211`.
+On macOS the terminal app may ask for *Local Network* access the first time.
 
 ---
 

@@ -405,13 +405,17 @@ def auth_group() -> None:
 @click.argument("name")
 @click.option("--remote", is_flag=True,
               help="Log in on ANOTHER machine with a short code + passphrase (see `auth remote`)")
-@click.option("--ttl", type=int, default=15, show_default=True, help="With --remote: minutes the code stays valid")
+@click.option("--lan", is_flag=True,
+              help="Log in on ANOTHER machine on this local network — no server, no account (see `auth scan`)")
+@click.option("--ttl", type=int, default=15, show_default=True,
+              help="With --remote/--lan: minutes the request stays valid")
 @click.option("--endpoint", "-e", default=None, help="With --remote: sharing server URL (overrides config)")
 @click.pass_context
-def auth_add(ctx: click.Context, name: str, remote: bool, ttl: int, endpoint: Optional[str]) -> None:
-    """Launch Claude OAuth login for a profile (--remote: on another machine)."""
-    if remote:
-        ctx.invoke(auth_remote, name=name, ttl=ttl, print_only=False, endpoint=endpoint, legacy_token=False)
+def auth_add(ctx: click.Context, name: str, remote: bool, lan: bool, ttl: int, endpoint: Optional[str]) -> None:
+    """Launch Claude OAuth login for a profile (--remote / --lan: on another machine)."""
+    if remote or lan:
+        ctx.invoke(auth_remote, name=name, ttl=ttl, print_only=False, endpoint=endpoint, legacy_token=False,
+                   lan=lan)
         return
     try:
         pm = _pm()
@@ -438,7 +442,10 @@ def auth_add(ctx: click.Context, name: str, remote: bool, ttl: int, endpoint: Op
 @click.option("--endpoint", "-e", default=None, help="Sharing server URL (overrides config)")
 @click.option("--token", "legacy_token", is_flag=True,
               help="Print a one-line `axd_…` token instead of a code (also works with `aimux auth fulfill`)")
-def auth_remote(name: str, ttl: int, print_only: bool, endpoint: Optional[str], legacy_token: bool) -> None:
+@click.option("--lan", is_flag=True,
+              help="Directly over the local network instead: no server, no account (other machine: `auth scan`)")
+def auth_remote(name: str, ttl: int, print_only: bool, endpoint: Optional[str], legacy_token: bool,
+                lan: bool) -> None:
     """Log in on ANOTHER machine; the credentials land in profile NAME here.
 
     You choose a one-time passphrase and get a short code (e.g. K7M2Q). On the
@@ -448,7 +455,16 @@ def auth_remote(name: str, ttl: int, print_only: bool, endpoint: Optional[str], 
     — the passphrase never reaches the server. A wrong passphrase cancels the
     transfer: one attempt per code. The other machine needs no account on the
     sharing server; this one must be logged in (`claudex share auth`).
+
+    --lan does the same straight over the local network: no server, no code
+    and no account on either machine — the other one runs `claudex auth scan`.
     """
+    if lan:
+        if legacy_token or print_only:
+            console.print("[red]Error:[/red] --lan cannot be combined with --token or --print-only")
+            sys.exit(1)
+        _auth_remote_lan(name, ttl)
+        return
     if not legacy_token:
         _auth_remote_code(name, ttl, print_only, endpoint)
         return
@@ -504,6 +520,41 @@ def _auth_remote_code(name: str, ttl: int, print_only: bool, endpoint: Optional[
         return
     console.print("Waiting for the other machine… (Ctrl-C cancels the transfer)")
     _collect_code_drop(req, timeout_s=ttl * 60 + 30)
+
+
+def _auth_remote_lan(name: str, ttl: int) -> None:
+    from claudex.core.lan_auth import LanLoginRequest
+
+    passphrase = _prompt_new_passphrase()
+    try:
+        req = LanLoginRequest(name, passphrase, on_status=lambda m: console.print(f"[cyan]{m}[/cyan]"))
+    except (ClaudexError, OSError) as e:
+        console.print(f"[red]Error:[/red] {e}")
+        sys.exit(1)
+    where = f"{req.addresses[0]}:{req.port}"
+    console.print(f"\nWaiting on the local network: profile [bold]{name}[/bold] on [bold]{req.hostname}[/bold]"
+                  f"  ({where}, {ttl} min, one attempt)\n")
+    console.print("On the other machine run:\n")
+    console.print("  [green bold]claudex auth scan[/green bold]\n")
+    console.print("and enter the same passphrase there.")
+    if req.announced:
+        console.print(f"[dim]If the scan cannot see this machine: claudex auth scan --host {where}[/dim]")
+    else:
+        console.print(f"[yellow]LAN discovery (mDNS) is unavailable here — on the other machine run[/yellow] "
+                      f"[green]claudex auth scan --host {where}[/green]")
+    console.print("Waiting… (Ctrl-C cancels)")
+    try:
+        profile = req.serve(timeout_s=ttl * 60)
+    except KeyboardInterrupt:
+        req.close()
+        console.print("\n[yellow]Cancelled.[/yellow]")
+        sys.exit(130)
+    except ClaudexError as e:
+        console.print(f"[red]Error:[/red] {e}")
+        sys.exit(1)
+    _seed_claude_json(profile.config_dir, seed_identity=False)
+    console.print(f"[green]✓[/green] Profile '{profile.name}' authenticated ({profile.auth_type}"
+                  f"{', ' + profile.email if profile.email else ''})")
 
 
 def _prompt_new_passphrase() -> str:
@@ -610,6 +661,69 @@ def auth_fulfill(code: Optional[str], endpoint: Optional[str]) -> None:
         sys.exit(130)
     where = f" to profile '{label}' on the other machine" if label else ""
     console.print(f"[green]✓[/green] Credentials delivered{where}. You can close this terminal.")
+
+
+@auth_group.command("scan")
+@click.option("--timeout", type=float, default=3.0, show_default=True, help="Seconds to listen for requests")
+@click.option("--host", "host_port", default=None,
+              help="Skip discovery and connect to HOST:PORT (shown on the other machine)")
+def auth_scan(timeout: float, host_port: Optional[str]) -> None:
+    """Find a login request on the local network and fulfil it HERE.
+
+    The other machine runs `claudex auth add NAME --lan` and picks a
+    passphrase. This one finds the request, asks for that passphrase (one
+    attempt — a wrong one cancels the request), runs `claude /login` and sends
+    the credentials straight to the other machine, encrypted under a key both
+    derive from the passphrase. No server and no account on either machine.
+    """
+    from claudex.core.drops import PassphraseMismatch
+    from claudex.core.lan_auth import fulfill_lan, parse_host_port, scan
+
+    try:
+        if host_port:
+            offer = parse_host_port(host_port)
+        else:
+            console.print("[cyan]Scanning the local network…[/cyan]")
+            offers = scan(timeout)
+            if not offers:
+                console.print("[yellow]No login requests found on the local network.[/yellow]\n"
+                              "  On the machine that needs the login run: "
+                              "[cyan]claudex auth add <profile> --lan[/cyan]\n"
+                              "  If it is waiting already, connect directly: "
+                              "[cyan]claudex auth scan --host HOST:PORT[/cyan]")
+                sys.exit(1)
+            offer = _pick_offer(offers)
+    except ClaudexError as e:
+        console.print(f"[red]Error:[/red] {e}")
+        sys.exit(1)
+    passphrase = click.prompt("Passphrase (one attempt)", hide_input=True)
+    try:
+        result = fulfill_lan(offer, passphrase, on_status=lambda m: console.print(f"[cyan]{m}[/cyan]"))
+    except PassphraseMismatch as e:
+        console.print(f"[red]✗[/red] {e}")
+        sys.exit(1)
+    except ClaudexError as e:
+        console.print(f"[red]Error:[/red] {e}")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Cancelled.[/yellow]")
+        sys.exit(130)
+    console.print(f"[green]✓[/green] Credentials delivered to profile '{result['label']}' on {result['host']}. "
+                  "You can close this terminal.")
+
+
+def _pick_offer(offers: list) -> dict:
+    def describe(o: dict) -> str:
+        addr = o["addresses"][0] if o["addresses"] else "?"
+        return f"profile [bold]{o['label']}[/bold] on [bold]{o['host']}[/bold] ({addr})"
+
+    if len(offers) == 1:
+        console.print(f"Found: {describe(offers[0])}")
+        return offers[0]
+    console.print("Login requests on the local network:")
+    for i, o in enumerate(offers, 1):
+        console.print(f"  {i}. {describe(o)}")
+    return offers[click.prompt("Which one", type=click.IntRange(1, len(offers)), default=1) - 1]
 
 
 @auth_group.command("login-tunnel")

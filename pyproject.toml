@@ -31,6 +31,7 @@ dependencies = [
     "tomli-w>=1.0",
     "cryptography>=41.0",
     "spake2>=0.9",
+    "zeroconf>=0.130",
 ]
 
 [project.optional-dependencies]
