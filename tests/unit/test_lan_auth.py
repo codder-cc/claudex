@@ -157,7 +157,8 @@ def test_parse_host_port():
     from claudex.core.lan_auth import parse_host_port
 
     assert parse_host_port(" 192.168.1.5:53211 ") == {"rid": None, "label": "?", "host": "192.168.1.5",
-                                                      "addresses": ["192.168.1.5"], "port": 53211}
+                                                      "backend": None, "addresses": ["192.168.1.5"],
+                                                      "port": 53211}
     for bad in ("192.168.1.5", "host:", ":80", "h:99999", "h:x"):
         with pytest.raises(ClaudexError):
             parse_host_port(bad)
@@ -175,3 +176,20 @@ def test_scan_finds_the_announced_request(home):
         assert found and found[0]["label"] == "work" and found[0]["port"] == req.port
     finally:
         req.close()
+
+
+def test_a_request_for_another_backend_is_refused_without_using_the_attempt(home, monkeypatch):
+    """aimux can announce codex/kimi requests on the same service; claudex logs in to Claude only."""
+    import claudex.core.lan_auth as lan
+
+    req, offer, out, t = _owner()
+    real_send = lan._send
+    monkeypatch.setattr(lan, "_send", lambda sock, obj: real_send(sock, {**obj, "backend": "codex"}
+                                                                  if obj.get("t") == "hello" else obj))
+    logins = []
+    with pytest.raises(ClaudexError, match="wants codex credentials"):
+        lan.fulfill_lan(offer, "pass word", login_runner=logins.append)
+    assert logins == []
+    monkeypatch.setattr(lan, "_send", real_send)
+    assert lan.fulfill_lan(offer, "pass word", login_runner=_fake_login)["label"] == "work"   # still usable
+    t.join(10)

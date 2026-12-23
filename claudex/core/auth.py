@@ -498,11 +498,13 @@ class AuthManager:
 
         Used during profile import to restore scopes, subscriptionType, rateLimitTier
         and any other metadata that Claude Code needs to show a fully authenticated
-        session rather than "Not logged in". Returns True if written and verified.
+        session rather than "Not logged in". The entry's other keys (e.g. MCP OAuth
+        tokens) are kept. Returns True if written and verified.
         """
         service, account = self._macos_keychain_service(config_dir)
-        blob = json.dumps({"claudeAiOauth": oauth_block})
-        return self._keychain_add_verified(service, account, blob)
+        existing = self._read_macos_keychain_blob(config_dir) or {}
+        existing["claudeAiOauth"] = oauth_block
+        return self._keychain_add_verified(service, account, json.dumps(existing))
 
     def _import_claude_credentials(self, profile_name: str, config_dir: Path) -> None:
         """Read credentials Claude wrote during /login and store them in our backend."""

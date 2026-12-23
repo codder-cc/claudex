@@ -423,3 +423,52 @@ def test_access_token_is_refreshed_before_it_expires(monkeypatch):
     stale = client_mod.SharingClient("https://codder.cc", jwt_with(_time.time() - 5), credentials=Creds())
     with pytest.raises(SharingAPIError, match="share auth"):
         stale.list_drops()
+
+
+# ── macOS: Claude Code reads the Keychain, not .credentials.json ─────────────
+
+def test_install_syncs_the_macos_keychain(home, monkeypatch):
+    """A transferred login must also land in the Keychain entry Claude Code
+    reads on macOS, or Claude keeps the old entry and says "Login expired"."""
+    import io
+    import tarfile
+
+    import claudex.constants as C
+    from claudex.core import drops
+    from claudex.core.auth import AuthManager
+    from claudex.core.profile import ProfileManager
+
+    ProfileManager().create("work")
+    oauth = {"accessToken": "sk-ant-oat01-new", "refreshToken": "sk-ant-ort01-new", "expiresAt": 1893456000000,
+             "scopes": ["user:inference"], "subscriptionType": "team"}
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, payload in ((".credentials.json", {"claudeAiOauth": oauth}),
+                              (".claude.json", {"oauthAccount": {"emailAddress": "w@x.y"}})):
+            raw = json.dumps(payload).encode()
+            info = tarfile.TarInfo(name)
+            info.size = len(raw)
+            tar.addfile(info, io.BytesIO(raw))
+    written = []
+    monkeypatch.setattr(AuthManager, "_write_macos_keychain_full",
+                        lambda self, config_dir, block: written.append((config_dir, block)) or True)
+    monkeypatch.setattr(C, "IS_MACOS", True)
+    profile = drops._install_into_profile("work", buf.getvalue())
+    assert written == [(profile.config_dir, oauth)]
+
+    # no usable token in the file: nothing is written
+    written.clear()
+    (profile.config_dir / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {"subscriptionType": "team"}}))
+    assert drops.sync_macos_keychain(AuthManager(), profile.config_dir) is False and written == []
+
+
+def test_keychain_write_keeps_the_entrys_other_keys(monkeypatch, tmp_path):
+    from claudex.core.auth import AuthManager
+
+    stored = []
+    monkeypatch.setattr(AuthManager, "_read_macos_keychain_blob",
+                        lambda self, d: {"claudeAiOauth": {"subscriptionType": "team"}, "mcpOAuth": {"srv": {"t": 1}}})
+    monkeypatch.setattr(AuthManager, "_keychain_add_verified",
+                        lambda self, service, account, blob: stored.append(json.loads(blob)) or True)
+    assert AuthManager.__new__(AuthManager)._write_macos_keychain_full(tmp_path, {"accessToken": "sk-ant-oat01-x"})
+    assert stored == [{"claudeAiOauth": {"accessToken": "sk-ant-oat01-x"}, "mcpOAuth": {"srv": {"t": 1}}}]

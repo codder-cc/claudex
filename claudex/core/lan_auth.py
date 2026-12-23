@@ -13,9 +13,13 @@ B accepts exactly one passphrase attempt per request: a wrong one — or anyone
 else on the LAN racing in first — cancels the request; start again for a new
 one. Connections that never answer do not use the attempt up.
 
+Same protocol as aimux (``aimux auth add --lan`` / ``aimux auth scan``): either
+tool can fulfil the other's request, claudex for Claude requests only. A request
+without a ``backend`` field is a Claude request.
+
 Wire protocol: 4-byte big-endian length + JSON frames.
 
-    B -> A  hello    {v, rid, label, host, pake}   B's SPAKE2 message
+    B -> A  hello    {v, rid, label, host, backend, pake}   B's SPAKE2 message
     A -> B  answer   {pake, confirm}               the one attempt
     B -> A  confirm  {confirm} | mismatch | gone
     A -> B  bundle   {data} | cancel {reason}      after `claude /login` on A
@@ -119,7 +123,8 @@ def _announce(rid: str, port: int, label: str, host: str, addresses: List[str]):
             f"claudex-{rid}.{SERVICE_TYPE}",
             addresses=[socket.inet_aton(ip) for ip in addresses],
             port=port,
-            properties={"v": str(PROTOCOL_VERSION), "rid": rid, "label": label[:60], "host": host[:60]},
+            properties={"v": str(PROTOCOL_VERSION), "rid": rid, "label": label[:60], "host": host[:60],
+                        "backend": "claude"},
         )
         zc = Zeroconf()
         zc.register_service(info)
@@ -143,8 +148,8 @@ def _withdraw(handle) -> None:
 
 
 def scan(timeout: float = 3.0) -> List[dict]:
-    """Login requests announced on the local network:
-    ``[{rid, label, host, addresses, port}, …]``."""
+    """Login requests announced on the local network (claudex's and aimux's):
+    ``[{rid, label, host, backend, addresses, port}, …]``."""
     try:
         from zeroconf import ServiceBrowser, Zeroconf
     except ImportError:
@@ -180,7 +185,7 @@ def scan(timeout: float = 3.0) -> List[dict]:
             if props.get("v") != str(PROTOCOL_VERSION) or not props.get("rid"):
                 continue
             offers.append({"rid": props["rid"], "label": props.get("label") or "?",
-                           "host": props.get("host") or "?",
+                           "host": props.get("host") or "?", "backend": props.get("backend") or "claude",
                            "addresses": list(info.parsed_addresses()), "port": info.port})
         return offers
     finally:
@@ -192,7 +197,7 @@ def parse_host_port(text: str) -> dict:
     host, sep, port = str(text).strip().rpartition(":")
     if not sep or not host or not port.isdigit() or not 0 < int(port) < 65536:
         raise ClaudexError(f"Expected HOST:PORT, got '{text}'")
-    return {"rid": None, "label": "?", "host": host, "addresses": [host], "port": int(port)}
+    return {"rid": None, "label": "?", "host": host, "backend": None, "addresses": [host], "port": int(port)}
 
 
 # ── machine B: the one that needs the login ──────────────────────────────────
@@ -276,7 +281,7 @@ class LanLoginRequest:
                 _send_quietly(conn, {"t": "gone"})
                 return
             _send(conn, {"t": "hello", "v": PROTOCOL_VERSION, "rid": self.rid, "label": self.profile_name,
-                         "host": self.hostname, "pake": self._pake_msg})
+                         "host": self.hostname, "backend": "claude", "pake": self._pake_msg})
             msg = _recv(conn)
             if msg.get("t") != "answer":
                 return                       # not one of ours: the attempt stays unused
@@ -357,6 +362,9 @@ def fulfill_lan(offer: dict, passphrase: str, login_runner: Optional[Callable[[d
             raise ClaudexError("The other machine answered with a different request — scan again")
         rid = str(hello.get("rid") or "")
         host = str(hello.get("host") or offer.get("host") or "the other machine")
+        if (hello.get("backend") or "claude") != "claude":
+            raise ClaudexError(f"That request wants {hello['backend']} credentials; claudex can only log in "
+                               "to Claude (use `aimux auth scan`)")
         state, msg = pake_start("A", passphrase)
         keys = pake_finish(state, str(hello.get("pake") or ""), rid)
         _send(sock, {"t": "answer", "pake": msg, "confirm": keys.confirm("A")})

@@ -494,6 +494,7 @@ def auth_remote(name: str, ttl: int, print_only: bool, endpoint: Optional[str], 
     _seed_claude_json(profile.config_dir, seed_identity=False)
     console.print(f"[green]✓[/green] Profile '{profile.name}' authenticated ({profile.auth_type}"
                   f"{', ' + profile.email if profile.email else ''})")
+    _warn_if_keychain_stale(profile)
 
 
 def _auth_remote_code(name: str, ttl: int, print_only: bool, endpoint: Optional[str]) -> None:
@@ -555,6 +556,15 @@ def _auth_remote_lan(name: str, ttl: int) -> None:
     _seed_claude_json(profile.config_dir, seed_identity=False)
     console.print(f"[green]✓[/green] Profile '{profile.name}' authenticated ({profile.auth_type}"
                   f"{', ' + profile.email if profile.email else ''})")
+    _warn_if_keychain_stale(profile)
+
+
+def _warn_if_keychain_stale(profile) -> None:
+    """macOS: Claude Code reads the Keychain, not .credentials.json — say so if it did not take."""
+    if _auth().macos_keychain_token_present(profile.config_dir) is False:
+        console.print("[yellow]Warning:[/yellow] the credentials are installed, but the macOS Keychain entry "
+                      "Claude Code reads could not be updated, so Claude may ask you to log in. "
+                      "Check with [cyan]claudex doctor[/cyan].")
 
 
 def _prompt_new_passphrase() -> str:
@@ -592,6 +602,7 @@ def _collect_code_drop(req, timeout_s: float) -> None:
     _seed_claude_json(profile.config_dir, seed_identity=False)
     console.print(f"[green]✓[/green] Profile '{profile.name}' authenticated ({profile.auth_type}"
                   f"{', ' + profile.email if profile.email else ''})")
+    _warn_if_keychain_stale(profile)
 
 
 @auth_group.command("collect")
@@ -617,6 +628,7 @@ def auth_collect(name: str, timeout: int) -> None:
     _clear_pending_drop(name)
     _seed_claude_json(profile.config_dir, seed_identity=False)
     console.print(f"[green]✓[/green] Profile '{profile.name}' authenticated ({profile.auth_type})")
+    _warn_if_keychain_stale(profile)
 
 
 @auth_group.command("fulfill")
@@ -684,7 +696,13 @@ def auth_scan(timeout: float, host_port: Optional[str]) -> None:
             offer = parse_host_port(host_port)
         else:
             console.print("[cyan]Scanning the local network…[/cyan]")
-            offers = scan(timeout)
+            found = scan(timeout)
+            offers = [o for o in found if o["backend"] == "claude"]
+            if found and not offers:
+                kinds = ", ".join(sorted({o["backend"] for o in found}))
+                console.print(f"[yellow]Only {kinds} requests on the local network — claudex logs in to Claude; "
+                              "use [cyan]aimux auth scan[/cyan] for those.[/yellow]")
+                sys.exit(1)
             if not offers:
                 console.print("[yellow]No login requests found on the local network.[/yellow]\n"
                               "  On the machine that needs the login run: "

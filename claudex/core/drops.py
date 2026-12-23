@@ -149,6 +149,10 @@ def _install_into_profile(profile_name: str, bundle: bytes):
     install_auth_bundle(profile.config_dir, bundle)
     am = AuthManager()
     am._import_claude_credentials(profile.name, profile.config_dir)
+    if C.IS_MACOS:
+        # Claude Code on macOS reads the Keychain, not .credentials.json: without
+        # this it keeps the profile's old entry and reports "Login expired".
+        sync_macos_keychain(am, profile.config_dir)
     auth_type, email, _, _, _ = am._read_claude_creds(profile.config_dir)
     profile.auth_type = auth_type if auth_type != "none" else profile.auth_type
     email = email or _email_from_claude_json(profile.config_dir)
@@ -156,6 +160,18 @@ def _install_into_profile(profile_name: str, bundle: bytes):
         profile.email = email
     profile.save()
     return profile
+
+
+def sync_macos_keychain(am, config_dir: Path) -> bool:
+    """Copy the profile's ``.credentials.json`` OAuth block into the Keychain
+    entry Claude Code reads for *config_dir*. True if written and verified."""
+    try:
+        block = json.loads((config_dir / ".credentials.json").read_text(encoding="utf-8"))["claudeAiOauth"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    if not isinstance(block, dict) or not block.get("accessToken"):
+        return False
+    return am._write_macos_keychain_full(config_dir, block)
 
 
 def check_passphrase(passphrase: str) -> None:
